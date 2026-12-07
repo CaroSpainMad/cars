@@ -611,8 +611,9 @@ function physics(dt, inp, c, fx){
 /* ---------- Carrera ---------- */
 function startRace(i){
   const T = TRACKS[i]; G.ti = i; G.T = T;
-  if (!initGL()){ alert('Tu navegador no admite WebGL, necesario para la vista 3D.'); G.T = null; return; }
-  prepareGround(T); ensureMini(T);
+  if (!CPU && !initGL()) CPU = true;
+  if (CPU){ glc.style.display = 'none'; prepareGroundCPU(T); } else { prepareGround(T); if (CPU) glc.style.display = 'none'; }
+  ensureMini(T);
   const nR = SET.rivals, back = 6 + 5 * nR, si = (T.N - back) % T.N, lane = T.width * 0.2;
   const po = nR ? (nR % 2 ? -lane : lane) : 0;
   car.x = T.x[si] - Math.sin(T.ang[si]) * po; car.y = T.y[si] + Math.cos(T.ang[si]) * po; car.a = T.ang[si]; car.vx = car.vy = 0; car.steer = 0; car.onTrack = true;
@@ -633,6 +634,7 @@ function startRace(i){
   $('hud').classList.remove('hidden'); $('touch').classList.remove('hidden'); $('flash').classList.add('hidden'); $('wrong').classList.add('hidden');
   const bl = store.get('cars.lap.' + T.id);
   hudCache.best = null; hudCache.bestVal = bl ? +bl / 1000 : null;
+  if (CPU && !G.cpuMsg){ G.cpuMsg = 1; flash('Modo compatible (sin WebGL' + (glWhy ? ': ' + glWhy.slice(0, 70) : '') + ')', 7); }
 }
 function toMenu(){
   G.state = 'menu';
@@ -855,6 +857,7 @@ const FOG = [215, 236, 250];
 const CAM = { x: 0, y: 0, a: 0, h: 76 };
 let CD0 = 1, CD1 = 0;
 let gl = null, glProg = null, glTex = null, glTrackId = null, glIs2 = false, glU = null;
+let CPU = location.search.indexOf('cpu') >= 0, glWhy = CPU ? 'forzado' : '', cpuPx = null, cpuId = null, cpuW = 0, cpuH = 0, cpuOff = null, cpuCtx = null, cpuImg = null;
 
 const VS = 'attribute vec2 aP;void main(){gl_Position=vec4(aP,0.0,1.0);}';
 const FS = [
@@ -888,7 +891,7 @@ const FS = [
 
 function glCompile(type, src){
   const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)){ console.error('shader: ' + gl.getShaderInfoLog(sh)); return null; }
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)){ glWhy = 'shader: ' + (gl.getShaderInfoLog(sh) || '?'); console.error(glWhy); return null; }
   return sh;
 }
 function initGL(){
@@ -897,11 +900,11 @@ function initGL(){
   const opt = { alpha: true, antialias: false, premultipliedAlpha: true, depth: false, stencil: false };
   gl = glc.getContext('webgl2', opt); glIs2 = !!gl;
   if (!gl) gl = glc.getContext('webgl', opt) || glc.getContext('experimental-webgl', opt);
-  if (!gl) return false;
+  if (!gl){ glWhy = 'sin contexto WebGL'; return false; }
   const vs = glCompile(gl.VERTEX_SHADER, VS), fs = glCompile(gl.FRAGMENT_SHADER, FS);
   if (!vs || !fs){ gl = null; return false; }
   const pr = gl.createProgram(); gl.attachShader(pr, vs); gl.attachShader(pr, fs); gl.linkProgram(pr);
-  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)){ console.error('link: ' + gl.getProgramInfoLog(pr)); gl = null; return false; }
+  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)){ glWhy = 'link: ' + (gl.getProgramInfoLog(pr) || '?'); console.error(glWhy); gl = null; return false; }
   glProg = pr; gl.useProgram(pr);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
@@ -927,6 +930,7 @@ function prepareGround(T){
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, glTex);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  { const er = gl.getError(); if (er){ glWhy = 'textura ' + er; CPU = true; prepareGroundCPU(T); return; } }
   if (glIs2){ gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); }
   else gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -937,6 +941,42 @@ function prepareGround(T){
   glTrackId = T.id;
   T.canvas.width = T.canvas.height = 1; // libera memoria: la textura ya está en la GPU
 }
+
+/* Modo compatible sin WebGL: suelo calculado en CPU a menor resolución */
+function prepareGroundCPU(T){
+  if (cpuId === T.id && cpuPx) return;
+  renderTrack(T);
+  cpuPx = T.canvas.getContext('2d').getImageData(0, 0, T.W, T.H).data; cpuW = T.W; cpuH = T.H; cpuId = T.id;
+  T.canvas.width = T.canvas.height = 1;
+}
+function drawGroundCPU(T){
+  const sc = (W * H > 1.0e6) ? 3 : 2, top = Math.floor(LAY.hy) + 1, gw = Math.ceil(W / sc), gh = Math.ceil((H - top) / sc);
+  if (gh < 1 || !cpuPx) return;
+  if (!cpuOff || cpuOff.width !== gw || cpuOff.height !== gh){
+    cpuOff = document.createElement('canvas'); cpuOff.width = gw; cpuOff.height = gh;
+    cpuCtx = cpuOff.getContext('2d'); cpuImg = cpuCtx.createImageData(gw, gh);
+  }
+  const out = cpuImg.data, f = LAY.f, hy = LAY.hy, camH = CAM.h, ww = cpuW, hh = cpuH, px = cpuPx, rx = -CD1, ry = CD0;
+  const F0 = FOG[0], F1 = FOG[1], F2 = FOG[2];
+  for (let y = 0; y < gh; y++){
+    const dy = top + (y + 0.5) * sc - hy, z = camH * f / dy;
+    let t = (z - 600) / 2800; t = t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
+    const r0 = (0.5 * sc - W / 2) * z / f, stp = z * sc / f;
+    let X = CAM.x + CD0 * z + rx * r0, Y = CAM.y + CD1 * z + ry * r0;
+    const dX = rx * stp, dY = ry * stp;
+    let o = y * gw * 4;
+    for (let x = 0; x < gw; x++){
+      let r = 53, g = 115, b = 63;
+      if (X >= 0 && Y >= 0){ const ix = X | 0, iy = Y | 0; if (ix < ww && iy < hh){ const q = (iy * ww + ix) * 4; r = px[q]; g = px[q + 1]; b = px[q + 2]; } }
+      out[o] = r + (F0 - r) * t; out[o + 1] = g + (F1 - g) * t; out[o + 2] = b + (F2 - b) * t; out[o + 3] = 255;
+      o += 4; X += dX; Y += dY;
+    }
+  }
+  cpuCtx.putImageData(cpuImg, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(cpuOff, 0, top, gw * sc, gh * sc);
+}
+
 function drawGround(T){
   gl.viewport(0, 0, glc.width, glc.height);
   gl.useProgram(glProg);
@@ -1109,7 +1149,7 @@ function render(dt){
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
   const T = G.T;
   if (!T || G.state === 'menu') return;
-  if (!gl || !glProg || gl.isContextLost()){ if (initGL()) prepareGround(T); else return; }
+  if (!CPU && (!gl || !glProg || gl.isContextLost())){ if (initGL()) prepareGround(T); else { CPU = true; glc.style.display = 'none'; prepareGroundCPU(T); } }
   const speed = Math.hypot(car.vx, car.vy);
   // cámara detrás del coche (sigue el rumbo con un poco de retraso)
   G.camA += angDiff(car.a, G.camA) * Math.min(1, dt * 6.5);
@@ -1118,7 +1158,7 @@ function render(dt){
   CAM.h = 74 + speed * 0.025;
   CAM.x = car.x - CD0 * dist; CAM.y = car.y - CD1 * dist;
 
-  drawGround(T);
+  if (CPU) drawGroundCPU(T); else drawGround(T);
   drawSky();
   drawSkids();
 
@@ -1236,7 +1276,7 @@ requestAnimationFrame(frame);
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')){
   addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
 }
-if (DBG) window.__cars = { G, car, TRACKS, DBG, startRace, SET, sfx, get laps(){ return laps; }, P };
+if (DBG) window.__cars = { G, car, TRACKS, DBG, startRace, SET, sfx, get CPU(){ return CPU; }, get why(){ return glWhy; }, get laps(){ return laps; }, P };
 })();
 </script>
 </body>
