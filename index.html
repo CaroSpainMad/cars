@@ -25,6 +25,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 #lap{font-size:12px;letter-spacing:.12em;color:var(--acc);font-weight:700}
 #time{font-size:30px;font-weight:800;font-style:italic;line-height:1.1}
 #last,#best{font-size:12px;color:var(--mut)}
+#delta{font-size:14px;font-weight:800;min-height:18px;font-variant-numeric:tabular-nums}
 #hudR{position:absolute;right:max(10px,env(safe-area-inset-right));top:max(10px,env(safe-area-inset-top));display:flex;flex-direction:column;align-items:flex-end;gap:6px}
 #btnMenu{pointer-events:auto;background:var(--panel);border:0;border-radius:10px;width:40px;height:34px;font-size:18px}
 #mini{background:var(--panel);border-radius:12px;width:160px;height:110px}
@@ -86,6 +87,7 @@ h1 span{color:var(--red)}
   <div id="hudL">
     <div id="lap">VUELTA 1/3</div>
     <div id="time">0:00.00</div>
+    <div id="delta"></div>
     <div id="last">Última: —</div>
     <div id="best">Mejor: —</div>
   </div>
@@ -130,7 +132,7 @@ h1 span{color:var(--red)}
     <button data-n="1">1</button><button data-n="3">3</button><button data-n="5">5</button>
   </div>
   <div id="tracks"></div>
-  <div class="hint">Teclado: flechas o WASD · Espacio: derrape · R: reiniciar · Esc: menú<br>Móvil: volante a la izquierda (arrástralo para girar); acelerar y frenar a la derecha. Salirte del asfalto te frena mucho.</div>
+  <div class="hint">Teclado: flechas o WASD · Espacio: derrape · R: reiniciar · Esc: menú<br>Móvil: volante a la izquierda (arrástralo para girar); acelerar y frenar a la derecha. Salirte del asfalto te frena mucho. Hay puntos de control: si te saltas uno, la vuelta no vale. Tu mejor vuelta se guarda como fantasma azul.</div>
 </div>
 
 <div id="result" class="overlay hidden">
@@ -228,6 +230,7 @@ function buildTrack(def){
     T.ang[i] = Math.atan2(T.y[b] - T.y[a], T.x[b] - T.x[a]);
   }
   T.trees = makeTrees(T);
+  T.gates = buildGates(T);
   return T;
 }
 const TRACKS = TRACK_DEFS.map(buildTrack);
@@ -503,7 +506,7 @@ function startRace(i){
   const back = 6, si = (T.N - back) % T.N;
   car.x = T.x[si]; car.y = T.y[si]; car.a = T.ang[si]; car.vx = car.vy = 0; car.steer = 0; car.onTrack = true;
   Object.assign(G, { clock: 0, prog: -back, lastIdx: si, idx: si, maxK: -1, lapStart: null, raceStart: null, lapTimes: [],
-    finT: 0, goT: 0, wrongT: 0, skidL: null, skidR: null, cd: 3.2, state: 'countdown', flashT: 0, camA: car.a });
+    finT: 0, goT: 0, wrongT: 0, skidL: null, skidR: null, cd: 3.2, state: 'countdown', flashT: 0, camA: car.a, cpNext: 1, warnCd: 0, rec: [], recN: 0, gptr: 0, ghost: loadGhost(T.id) });
   G.skids.length = 0;
   parts.length = 0; wId = null; wAng = 0; wheelApply();
   $('menu').classList.add('hidden'); $('result').classList.add('hidden');
@@ -519,12 +522,93 @@ function toMenu(){
 }
 function flash(text, secs){ const f = $('flash'); f.textContent = text; f.classList.remove('hidden'); G.flashT = secs; }
 
+/* ---------- Puntos de control (puertas) en orden ---------- */
+function buildGates(T){
+  const step = 20, K = Math.floor(T.N / step), half = T.width / 2 + 40, out = [];
+  for (let j = 0; j < K; j++){
+    const i = j * step;
+    out.push({ x: T.x[i], y: T.y[i], fx: Math.cos(T.ang[i]), fy: Math.sin(T.ang[i]), half });
+  }
+  return out;
+}
+function gateCrossed(g, x0, y0, x1, y1){
+  const s0 = (x0 - g.x) * g.fx + (y0 - g.y) * g.fy, s1 = (x1 - g.x) * g.fx + (y1 - g.y) * g.fy;
+  if (!(s0 < 0 && s1 >= 0)) return false;
+  const t = s0 / (s0 - s1), px = x0 + (x1 - x0) * t, py = y0 + (y1 - y0) * t;
+  return Math.abs(-(px - g.x) * g.fy + (py - g.y) * g.fx) <= g.half;
+}
+function checkGates(T, x0, y0, x1, y1){
+  const gs = T.gates, K = gs.length;
+  for (let guard = 0; guard < 3; guard++){
+    let hit = -1;
+    for (let j = G.cpNext; j <= G.cpNext + 2 && j < K; j++) if (gateCrossed(gs[j], x0, y0, x1, y1)) hit = j;
+    if (hit < 0) break;
+    G.cpNext = hit + 1;
+  }
+  if (G.warnCd <= 0 && G.cpNext < K){
+    for (let j = G.cpNext + 3; j < K; j++){
+      if (gateCrossed(gs[j], x0, y0, x1, y1)){ flash('¡Te saltaste un punto de control! Vuelve atrás', 2.5); G.warnCd = 3; break; }
+    }
+  }
+}
+
+/* ---------- Fantasma de la mejor vuelta ---------- */
+const GHOST_HZ = 30;
+const GHOST_STATE = { x: 0, y: 0, a: 0, steer: 0, braking: false, rev: false };
+function loadGhost(id){
+  try {
+    const o = JSON.parse(store.get('cars.ghost.' + id) || 'null');
+    if (o && Array.isArray(o.s) && o.s.length >= 12 && o.t > 0) return { t: o.t / 1000, s: o.s };
+  } catch(e){}
+  return null;
+}
+function saveGhost(id, lt, rec){
+  const s = new Array(rec.length);
+  for (let i = 0; i < rec.length; i += 4){
+    s[i] = Math.round(rec[i]); s[i + 1] = Math.round(rec[i + 1]); s[i + 2] = Math.round(rec[i + 2] * 100); s[i + 3] = Math.round(rec[i + 3]);
+  }
+  store.set('cars.ghost.' + id, JSON.stringify({ t: Math.round(lt * 1000), s }));
+  return s;
+}
+function resetRec(){ G.rec = []; G.recN = 0; G.gptr = 0; }
+function ghostAt(lt){
+  const g = G.ghost; if (!g || lt < 0) return null;
+  const s = g.s, n = s.length / 4, f = lt * GHOST_HZ;
+  if (n < 2 || f > n - 1 + GHOST_HZ * 0.8) return null;
+  const i = Math.max(0, Math.min(n - 2, Math.floor(f))), t = Math.max(0, Math.min(1, f - i)), a = 4 * i, b = a + 4;
+  GHOST_STATE.x = s[a] + (s[b] - s[a]) * t; GHOST_STATE.y = s[a + 1] + (s[b + 1] - s[a + 1]) * t;
+  GHOST_STATE.a = (s[a + 2] + (s[b + 2] - s[a + 2]) * t) / 100;
+  return GHOST_STATE;
+}
+function ghostDelta(){
+  const g = G.ghost; if (!g || G.lapStart == null || G.maxK < 0) return null;
+  const s = g.s, n = s.length / 4; if (n < 3) return null;
+  const p = G.prog - G.maxK * G.T.N; if (p < 3) return null;
+  let i = Math.min(G.gptr, n - 2);
+  while (i < n - 2 && s[4 * (i + 1) + 3] <= p) i++;
+  while (i > 0 && s[4 * i + 3] > p) i--;
+  G.gptr = i;
+  const p0 = s[4 * i + 3], p1 = s[4 * (i + 1) + 3];
+  const fr = p1 > p0 ? Math.max(0, Math.min(1, (p - p0) / (p1 - p0))) : 0;
+  return (G.clock - G.lapStart) - (i + fr) / GHOST_HZ;
+}
+
 function onCross(k, tc){
-  if (k === 0){ G.lapStart = tc; G.raceStart = tc; return; }
-  const lt = tc - G.lapStart; G.lapTimes.push(lt); G.lapStart = tc;
-  const best = Math.min.apply(null, G.lapTimes);
-  flash('Vuelta ' + k + ': ' + fmt(lt) + (lt <= best && G.lapTimes.length > 1 ? '  ★ mejor' : ''), 2.2);
-  if (k >= laps) finishRace(tc);
+  const T = G.T;
+  if (k === 0){ G.lapStart = tc; G.raceStart = tc; resetRec(); return; }
+  if (G.cpNext < T.gates.length){
+    flash('Vuelta no válida: te saltaste un punto de control', 3);
+    G.lapStart = tc; G.cpNext = 1; resetRec(); return;
+  }
+  const lt = tc - G.lapStart; G.lapTimes.push(lt); G.lapStart = tc; G.cpNext = 1;
+  const best = Math.min.apply(null, G.lapTimes), isBest = lt <= best && G.lapTimes.length > 1;
+  if (!G.ghost || lt < G.ghost.t){
+    G.rec.push(car.x, car.y, car.a, T.N);
+    G.ghost = { t: lt, s: saveGhost(T.id, lt, G.rec) };
+  }
+  resetRec();
+  flash('Vuelta ' + G.lapTimes.length + ': ' + fmt(lt) + (isBest ? '  ★ mejor' : ''), 2.2);
+  if (G.lapTimes.length >= laps) finishRace(tc);
 }
 function finishRace(tc){
   G.state = 'finished'; G.finT = 0; G.total = tc - G.raceStart;
@@ -567,6 +651,8 @@ function update(dt){
   G.clock += dt;
   if (G.goT > 0) G.goT -= dt;
   if (G.flashT > 0){ G.flashT -= dt; if (G.flashT <= 0) $('flash').classList.add('hidden'); }
+  if (G.warnCd > 0) G.warnCd -= dt;
+  const px0 = car.x, py0 = car.y;
   locate(T, car.x, car.y, G.lastIdx);
   car.onTrack = car.dist < T.width / 2 + 12;
   physics(dt, inp);
@@ -576,6 +662,7 @@ function update(dt){
     G.finT += dt; if (G.finT > 1.4) showResult();
     return;
   }
+  checkGates(T, px0, py0, car.x, car.y);
   // progreso y vueltas
   const N = T.N;
   let d = G.idx - G.lastIdx; if (d > N / 2) d -= N; else if (d < -N / 2) d += N;
@@ -585,6 +672,10 @@ function update(dt){
     G.maxK = k1;
     const frac = (k1 * N - prev) / ((G.prog - prev) || 1);
     onCross(k1, G.clock - dt + dt * Math.max(0, Math.min(1, frac)));
+  }
+  if (G.state === 'racing' && G.lapStart != null){
+    const lt = G.clock - G.lapStart, n = Math.floor(lt * GHOST_HZ);
+    while (G.recN <= n){ G.rec.push(car.x, car.y, car.a, G.prog - G.maxK * N); G.recN++; }
   }
   // sentido contrario
   const speed = Math.hypot(car.vx, car.vy);
@@ -801,12 +892,13 @@ function pushBox(out, wx, wy, z0, len, wid, hgt, yaw, cols, bias, stripe){
     }
   }
 }
-function drawCar3D(){
-  const a = car.a, fx = Math.cos(a), fy = Math.sin(a), rx = -fy, ry = fx;
-  const P = (lx, ly) => [car.x + fx * lx + rx * ly, car.y + fy * lx + ry * ly];
-  const body = [230, 57, 70], glass = [28, 42, 56], dark = [20, 20, 23], white = [244, 244, 244];
+function drawCar3D(st, ghost){
+  const a = st.a, fx = Math.cos(a), fy = Math.sin(a), rx = -fy, ry = fx;
+  const P = (lx, ly) => [st.x + fx * lx + rx * ly, st.y + fy * lx + ry * ly];
+  const body = ghost ? [120, 195, 255] : [230, 57, 70], glass = ghost ? [70, 100, 140] : [28, 42, 56];
+  const dark = ghost ? [50, 80, 120] : [20, 20, 23], white = ghost ? [235, 247, 255] : [244, 244, 244];
   // sombra
-  const sh = []; let ok = true;
+  const sh = []; let ok = !ghost;
   [[-24, -13], [24, -13], [24, 13], [-24, 13]].forEach(e => {
     const q = P(e[0], e[1]);
     if (ok && proj(q[0] + 3, q[1] + 4, 0)) sh.push([PX, PY]); else ok = false;
@@ -814,22 +906,24 @@ function drawCar3D(){
   if (ok){ ctx.fillStyle = 'rgba(0,0,0,.30)'; ctx.beginPath(); ctx.moveTo(sh[0][0], sh[0][1]); for (let i = 1; i < 4; i++) ctx.lineTo(sh[i][0], sh[i][1]); ctx.closePath(); ctx.fill(); }
   const faces = []; let q;
   [[13, -11.5, 1], [13, 11.5, 1], [-13, -11.5, 0], [-13, 11.5, 0]].forEach(w => {
-    q = P(w[0], w[1]); pushBox(faces, q[0], q[1], 0, 11, 5.5, 9.5, a + (w[2] ? car.steer * 0.45 : 0), { top: dark, side: dark }, 0);
+    q = P(w[0], w[1]); pushBox(faces, q[0], q[1], 0, 11, 5.5, 9.5, a + (w[2] ? st.steer * 0.45 : 0), { top: dark, side: dark }, 0);
   });
   q = P(0, 0); pushBox(faces, q[0], q[1], 3, 42, 21, 8, a, { top: body, side: body }, 0, white);
   q = P(-4, 0); pushBox(faces, q[0], q[1], 11, 20, 17, 7, a, { top: body, side: glass, rear: glass, front: glass }, 0, white);
-  const tl = (car.braking || car.rev) ? (car.rev ? [255, 255, 255] : [255, 52, 52]) : [150, 22, 32];
+  const tl = ghost ? body : (st.braking || st.rev) ? (st.rev ? [255, 255, 255] : [255, 52, 52]) : [150, 22, 32];
   [-7, 7].forEach(ly => { q = P(-21.6, ly); pushBox(faces, q[0], q[1], 6, 1.4, 6.5, 2.6, a, { top: tl, side: tl }, 6); });
   [-8, 8].forEach(ly => { q = P(-19, ly); pushBox(faces, q[0], q[1], 11, 2, 1.6, 3.4, a, { top: dark, side: dark }, 2); });
   q = P(-19.5, 0); pushBox(faces, q[0], q[1], 14.2, 6, 23, 1.4, a, { top: dark, side: dark }, 3);
   faces.sort((u, v) => v.d - u.d);
   ctx.lineJoin = 'round'; ctx.lineWidth = 0.7; ctx.strokeStyle = 'rgba(0,0,0,.28)';
+  ctx.globalAlpha = ghost ? 0.5 : 1;
   for (let i = 0; i < faces.length; i++){
     const f = faces[i]; ctx.fillStyle = f.f; ctx.beginPath(); ctx.moveTo(f.p[0][0], f.p[0][1]);
     for (let k = 1; k < f.p.length; k++) ctx.lineTo(f.p[k][0], f.p[k][1]);
     ctx.closePath(); ctx.fill(); ctx.stroke();
   }
-  if (car.braking){
+  ctx.globalAlpha = 1;
+  if (!ghost && st.braking){
     [-7, 7].forEach(ly => {
       const e = P(-23, ly);
       if (proj(e[0], e[1], 7)){ ctx.fillStyle = 'rgba(255,40,40,.35)'; ctx.beginPath(); ctx.arc(PX, PY, 13 * PK, 0, 7); ctx.fill(); }
@@ -873,6 +967,8 @@ function render(dt){
     if (proj(parts[i].x, parts[i].y, 5)) objs.push({ z: PZ, k: 1, i });
   }
   objs.push({ z: proj(car.x, car.y, 0) ? PZ : dist, k: 2, i: 0 });
+  const gh = (G.state === 'racing' && G.lapStart != null) ? ghostAt(G.clock - G.lapStart) : null;
+  if (gh && proj(gh.x, gh.y, 0)) objs.push({ z: PZ, k: 3, gh });
   objs.sort((u, v) => v.z - u.z);
   for (let n = 0; n < objs.length; n++){
     const o = objs[n];
@@ -883,14 +979,18 @@ function render(dt){
       const kk = p.l / p.m;
       ctx.fillStyle = 'rgba(' + p.c + ',' + (kk * 0.5).toFixed(3) + ')';
       ctx.beginPath(); ctx.arc(PX, PY, p.s * (1 + (1 - kk) * 1.6) * PK, 0, 7); ctx.fill();
-    } else drawCar3D();
+    } else if (o.k === 3) drawCar3D(o.gh, true);
+    else drawCar3D(car, false);
   }
 
   // HUD
-  const curLap = Math.max(1, Math.min(laps, G.maxK + 1));
+  const curLap = Math.max(1, Math.min(laps, G.lapTimes.length + 1));
   setText('lap', 'lap', 'VUELTA ' + curLap + '/' + laps);
   const lapT = G.state === 'finished' ? G.total : (G.lapStart == null ? 0 : G.clock - G.lapStart);
   setText('time', 'time', fmt(lapT));
+  const gd = G.state === 'racing' ? ghostDelta() : null;
+  setText('delta', 'delta', gd == null ? '' : (gd > 0 ? '+' : '\u2212') + Math.abs(gd).toFixed(2));
+  if (gd != null) $('delta').style.color = gd > 0 ? '#ff6b6b' : '#6bff8a';
   const lastT = G.lapTimes.length ? G.lapTimes[G.lapTimes.length - 1] : null;
   setText('last', 'last', 'Última: ' + (lastT == null ? '—' : fmt(lastT)));
   let bestShow = G.lapTimes.length ? Math.min.apply(null, G.lapTimes) : null;

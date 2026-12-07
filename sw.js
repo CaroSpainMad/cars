@@ -1,4 +1,4 @@
-const CACHE = 'cars-v3';
+const CACHE = 'cars-v4';
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
