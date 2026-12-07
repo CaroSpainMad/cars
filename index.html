@@ -43,6 +43,9 @@ body.touch #touch{display:block}
 #touch .cl,#touch .cr{position:absolute;bottom:max(16px,env(safe-area-inset-bottom));display:flex;align-items:flex-end;gap:12px}
 #touch .cl{left:max(16px,env(safe-area-inset-left))}
 #touch .cr{right:max(16px,env(safe-area-inset-right))}
+#wheel{pointer-events:auto;touch-action:none;width:150px;height:150px;border-radius:50%}
+#wheel svg{display:block;pointer-events:none}
+#wheel.on circle:first-child{fill:rgba(255,183,3,.18)}
 #touch .col{display:flex;flex-direction:column;align-items:center;gap:10px}
 #touch button{pointer-events:auto;touch-action:none;border:2px solid rgba(255,255,255,.35);background:rgba(18,21,27,.45);width:70px;height:70px;border-radius:50%;font-size:26px;line-height:1;-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
 #touch button.on{background:rgba(255,183,3,.55);border-color:var(--acc)}
@@ -97,8 +100,18 @@ h1 span{color:var(--red)}
 
 <div id="touch" class="hidden">
   <div class="cl">
-    <button data-k="left" aria-label="Izquierda">◀</button>
-    <button data-k="right" aria-label="Derecha">▶</button>
+    <div id="wheel" aria-label="Volante">
+      <svg viewBox="-50 -50 100 100" width="100%" height="100%">
+        <circle r="46" fill="rgba(18,21,27,.45)"/>
+        <circle r="38" fill="none" stroke="#2b323e" stroke-width="11"/>
+        <circle r="43.5" fill="none" stroke="rgba(255,255,255,.4)" stroke-width="1.5"/>
+        <circle r="32.5" fill="none" stroke="rgba(255,255,255,.2)" stroke-width="1"/>
+        <line x1="-33" y1="0" x2="33" y2="0" stroke="#2b323e" stroke-width="8"/>
+        <line x1="0" y1="0" x2="0" y2="33" stroke="#2b323e" stroke-width="8"/>
+        <circle r="11" fill="#e63946" stroke="#fff" stroke-width="1.5"/>
+        <rect x="-3.5" y="-44" width="7" height="12" rx="2" fill="#ffb703"/>
+      </svg>
+    </div>
   </div>
   <div class="cr">
     <div class="col">
@@ -116,7 +129,7 @@ h1 span{color:var(--red)}
     <button data-n="1">1</button><button data-n="3">3</button><button data-n="5">5</button>
   </div>
   <div id="tracks"></div>
-  <div class="hint">Teclado: flechas o WASD · Espacio: derrape · R: reiniciar · Esc: menú<br>Móvil: botones en pantalla. Salirte del asfalto te frena mucho.</div>
+  <div class="hint">Teclado: flechas o WASD · Espacio: derrape · R: reiniciar · Esc: menú<br>Móvil: volante a la izquierda (arrástralo para girar); acelerar y frenar a la derecha. Salirte del asfalto te frena mucho.</div>
 </div>
 
 <div id="result" class="overlay hidden">
@@ -332,7 +345,7 @@ addEventListener('keydown', e => {
   if (e.code === 'Escape' && G.state !== 'menu') toMenu();
 });
 addEventListener('keyup', e => { keys[e.code] = false; });
-addEventListener('blur', () => { for (const k in keys) keys[k] = false; for (const k in touch) touch[k] = false; syncTouchUI(); });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; for (const k in touch) touch[k] = false; wId = null; wheel && wheel.classList.remove('on'); syncTouchUI(); });
 function syncTouchUI(){ document.querySelectorAll('#touch button').forEach(b => b.classList.toggle('on', !!touch[b.dataset.k])); }
 document.querySelectorAll('#touch button').forEach(b => {
   const k = b.dataset.k;
@@ -346,12 +359,38 @@ document.querySelectorAll('#touch button').forEach(b => {
 });
 if ((window.matchMedia && matchMedia('(pointer:coarse)').matches) || navigator.maxTouchPoints > 0) document.body.classList.add('touch');
 
+const wheel = $('wheel'), wheelSvg = wheel.firstElementChild;
+const WHEEL_MAX = 100, WHEEL_FULL = 80;
+let wAng = 0, wId = null, wStart = 0, wBase = 0;
+function wheelPointerAngle(e){
+  const r = wheel.getBoundingClientRect();
+  return Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2));
+}
+function wheelApply(){ wheelSvg.style.transform = 'rotate(' + wAng.toFixed(1) + 'deg)'; }
+wheel.addEventListener('pointerdown', e => {
+  if (wId !== null) return;
+  wId = e.pointerId; try { wheel.setPointerCapture(e.pointerId); } catch(_){}
+  wStart = wheelPointerAngle(e); wBase = wAng; wheel.classList.add('on'); e.preventDefault();
+});
+wheel.addEventListener('pointermove', e => {
+  if (e.pointerId !== wId) return;
+  const d = angDiff(wheelPointerAngle(e), wStart) * 180 / Math.PI;
+  wAng = Math.max(-WHEEL_MAX, Math.min(WHEEL_MAX, wBase + d)); wheelApply(); e.preventDefault();
+});
+const wheelRelease = e => { if (e.pointerId !== wId) return; wId = null; wheel.classList.remove('on'); };
+wheel.addEventListener('pointerup', wheelRelease);
+wheel.addEventListener('pointercancel', wheelRelease);
+wheel.addEventListener('lostpointercapture', wheelRelease);
+wheel.addEventListener('contextmenu', e => e.preventDefault());
+
 function readInput(){
   if (DBG && DBG.force) return DBG.force;
+  const ws = Math.max(-1, Math.min(1, wAng / WHEEL_FULL));
+  const ks = ((keys.ArrowRight || keys.KeyD) ? 1 : 0) - ((keys.ArrowLeft || keys.KeyA) ? 1 : 0);
   return {
     gas: (keys.ArrowUp || keys.KeyW || touch.gas) ? 1 : 0,
     brake: (keys.ArrowDown || keys.KeyS || touch.brake) ? 1 : 0,
-    steer: ((keys.ArrowRight || keys.KeyD || touch.right) ? 1 : 0) - ((keys.ArrowLeft || keys.KeyA || touch.left) ? 1 : 0),
+    steer: Math.abs(ws) > 0.02 ? ws : ks,
     hand: !!(keys.Space || touch.hand)
   };
 }
@@ -444,7 +483,7 @@ function startRace(i){
   car.x = T.x[si]; car.y = T.y[si]; car.a = T.ang[si]; car.vx = car.vy = 0; car.steer = 0; car.onTrack = true;
   Object.assign(G, { clock: 0, prog: -back, lastIdx: si, idx: si, maxK: -1, lapStart: null, raceStart: null, lapTimes: [],
     finT: 0, goT: 0, wrongT: 0, skidL: null, skidR: null, cd: 3.2, state: 'countdown', flashT: 0 });
-  parts.length = 0;
+  parts.length = 0; wId = null; wAng = 0; wheelApply();
   G.cx = car.x; G.cy = car.y; G.zoom = 0;
   $('menu').classList.add('hidden'); $('result').classList.add('hidden');
   $('hud').classList.remove('hidden'); $('touch').classList.remove('hidden'); $('flash').classList.add('hidden'); $('wrong').classList.add('hidden');
@@ -554,6 +593,7 @@ const hudCache = { lap: '', time: '', last: '', best: '', kmh: '', bestVal: null
 function setText(id, key, val){ if (hudCache[key] !== val){ hudCache[key] = val; $(id).textContent = val; } }
 
 function render(dt){
+  if (wId === null && wAng !== 0){ wAng *= Math.exp(-dt * 12); if (Math.abs(wAng) < 0.3) wAng = 0; wheelApply(); }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#35733f'; ctx.fillRect(0, 0, W, H);
   const T = G.T; if (!T || G.state === 'menu') return;
