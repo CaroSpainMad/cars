@@ -1,7 +1,7 @@
 {
-  "name": "Cars - Simulador 2D",
+  "name": "Cars - Simulador de coches",
   "short_name": "Cars",
-  "description": "Simulador de coches 2D cenital con varios circuitos y contrarreloj.",
+  "description": "Simulador de coches con vista 3D desde detrás, varios circuitos y contrarreloj.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
